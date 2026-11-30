@@ -33,15 +33,132 @@ local function ArrayToDict(t, hydridMode, valueOverride, typeStrict)
 	return tmp
 end
 
-local global_container
+-- * Local replacement for luau/SomeHub's UniversalMethodFinder (that repo is gone).
+-- * It finds executor functions that go by different names on different executors and puts them in
+-- * global_container under one standard name. Known names are tried first; if none exist, the executor
+-- * environment is scanned (breadth-first) and each function name is tested against the filter strings below.
+local global_container = {}
 do
-	local filename = "UniversalMethodFinder"
+	local roots = {}
+	do
+		local seen = {}
+		local function add(t)
+			if type(t) == "table" and not seen[t] then
+				seen[t] = true
+				table.insert(roots, t)
+			end
+		end
+		if getgenv then
+			local ok, g = pcall(getgenv)
+			if ok then
+				add(g)
+			end
+		end
+		local ok, env = pcall(getfenv, 0)
+		if ok then
+			add(env)
+		end
+		add(_G)
+	end
 
-	local finder
-	finder, global_container = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/luau/SomeHub/main/" .. filename .. ".luau", true),
-		filename
-	)()
+	local function safe_index(t, k)
+		local ok, v = pcall(function()
+			return t[k]
+		end)
+		return ok and v or nil
+	end
+
+	local function resolve(path)
+		for _, root in roots do
+			local cur = root
+			for part in string.gmatch(path, "[^%.]+") do
+				if type(cur) ~= "table" then
+					cur = nil
+					break
+				end
+				cur = safe_index(cur, part)
+			end
+			if type(cur) == "function" then
+				return cur
+			end
+		end
+	end
+
+	local KNOWN_NAMES = {
+		base64encode = { "crypt.base64encode", "crypt.base64.encode", "crypt.base64_encode", "base64encode", "base64_encode", "base64.encode", "syn.crypt.base64.encode" },
+		gethiddenproperty = { "gethiddenproperty", "get_hidden_property", "gethiddenprop" },
+		gethui = { "gethui", "get_hidden_gui", "gethiddengui", "gethiddenui" },
+		getnilinstances = { "getnilinstances", "get_nil_instances" },
+		getscriptbytecode = { "getscriptbytecode", "get_script_bytecode" },
+		hash = { "crypt.hash", "syn.crypt.hash" },
+		protectgui = { "protectgui", "protect_gui", "syn.protect_gui" },
+		setthreadidentity = { "setthreadidentity", "set_thread_identity", "setidentity", "setthreadcontext", "syn.set_thread_identity" },
+	}
+
+	local function finder(filters, deep, maxDepth)
+		maxDepth = deep and math.min(maxDepth or 3, 3) or 1
+
+		local missing = {}
+		for name, filter_src in filters do
+			local f = resolve(name)
+			if not f and KNOWN_NAMES[name] then
+				for _, path in KNOWN_NAMES[name] do
+					f = resolve(path)
+					if f then
+						break
+					end
+				end
+			end
+			if f then
+				global_container[name] = f
+			else
+				local ok, check = pcall(loadstring, "return function(...) " .. (string.find(filter_src, "return", 1, true) and filter_src or "return " .. filter_src) .. " end")
+				if ok and check then
+					ok, check = pcall(check)
+				end
+				if ok and type(check) == "function" then
+					missing[name] = check
+				end
+			end
+		end
+
+		if next(missing) == nil then
+			return
+		end
+
+		-- * Breadth-first, so top-level globals are matched before anything nested
+		local visited = {}
+		local queue = {}
+		for _, root in roots do
+			table.insert(queue, { root, "", 1 })
+		end
+		local head = 1
+		while queue[head] and next(missing) ~= nil do
+			local t, parentName, depth = table.unpack(queue[head])
+			head += 1
+			if not visited[t] then
+				visited[t] = true
+				pcall(function()
+					for k, v in next, t do
+						if type(k) == "string" then
+							if type(v) == "function" then
+								local lk = string.lower(k)
+								for name, check in missing do
+									local ok, matched = pcall(check, lk, parentName)
+									if ok and matched then
+										global_container[name] = v
+										missing[name] = nil
+									end
+								end
+							elseif type(v) == "table" and depth < maxDepth then
+								table.insert(queue, { v, string.lower(k), depth + 1 })
+							end
+						end
+					end
+				end)
+			end
+		end
+	end
 
 	finder({
 		-- readbinarystring = 'string.find(...,"bin",nil,true)', -- ! Could match some unwanted stuff (getbinaryindex)
@@ -237,27 +354,8 @@ do -- * Load Region of Déjà Vu
 			end
 		end
 
-		local filename = "RequireOnlineModule"
-
-		-- Credits @boatbomber
-		local hashlib_sha384
-		pcall(function()
-			hashlib_sha384 = loadstring(
-				game:HttpGet("https://raw.githubusercontent.com/luau/SomeHub/main/" .. filename .. ".luau", true),
-				filename
-			)()(4544052033).sha384
-		end)
-
-		-- * Tests if sha384 exists then benchmark it
-		if hashlib_sha384 then
-			if sha384 then
-				sha384 = benchmark(sha384, hashlib_sha384, test_str)
-			else
-				sha384 = hashlib_sha384
-			end
-		end
-
-		assert(sha384, "sha384 hash function not found")
+		-- * The HashLib fallback was loaded through luau/SomeHub's RequireOnlineModule, which is gone.
+		-- * sha384 isn't used anywhere else in this file, so a missing hash function is no longer fatal.
 	end
 end
 
